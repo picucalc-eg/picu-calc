@@ -1,0 +1,128 @@
+name: publish-dist
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the leading v, e.g. 1.3.46"
+        required: true
+      expected_sha256:
+        description: "sha256 the downloaded APK must match"
+        required: true
+      expected_size:
+        description: "exact byte size the downloaded APK must have"
+        required: true
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-dist
+  cancel-in-progress: false
+
+jobs:
+  dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve version
+        id: v
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "release" ]; then
+            V="${{ github.event.release.tag_name }}"
+          else
+            V="${{ inputs.version }}"
+          fi
+          V="${V#v}"
+          case "$V" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "refusing version '$V'"; exit 1 ;;
+          esac
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve expectations
+        id: x
+        env:
+          ASSETS_JSON: ${{ toJSON(github.event.release.assets) }}
+          SHA_IN: ${{ inputs.expected_sha256 }}
+          SIZE_IN: ${{ inputs.expected_size }}
+        run: |
+          set -eu
+          if [ -n "${SHA_IN:-}" ]; then
+            SHA="$SHA_IN"; SIZE="$SIZE_IN"
+          else
+            SHA=$(printf '%s' "${ASSETS_JSON:-[]}" | jq -r '.[] | select(.name=="PICU-Calc.apk") | .digest // empty' | sed 's/^sha256://' | head -n1)
+            SIZE=$(printf '%s' "${ASSETS_JSON:-[]}" | jq -r '.[] | select(.name=="PICU-Calc.apk") | .size // empty' | head -n1)
+          fi
+          case "$SHA" in
+            [0-9a-f][0-9a-f]*) ;;
+            *) echo "no sha256 to check against; refusing to publish"; exit 1 ;;
+          esac
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Download the release asset
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          set -eu
+          curl -sSL --retry 4 --retry-delay 5 -o /tmp/PICU-Calc.apk \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${V}/PICU-Calc.apk"
+          ls -l /tmp/PICU-Calc.apk
+
+      - name: Verify size, hash and zip integrity
+        env:
+          WANT_SHA: ${{ steps.x.outputs.sha }}
+          WANT_SIZE: ${{ steps.x.outputs.size }}
+        run: |
+          set -eu
+          GOT_SIZE=$(stat -c%s /tmp/PICU-Calc.apk)
+          GOT_SHA=$(sha256sum /tmp/PICU-Calc.apk | cut -d' ' -f1)
+          echo "got size=$GOT_SIZE sha256=$GOT_SHA"
+          echo "want size=$WANT_SIZE sha256=$WANT_SHA"
+          [ "$GOT_SHA" = "$WANT_SHA" ] || { echo "sha256 mismatch"; exit 1; }
+          if [ -n "${WANT_SIZE:-}" ]; then
+            [ "$GOT_SIZE" = "$WANT_SIZE" ] || { echo "size mismatch"; exit 1; }
+          fi
+          unzip -tq /tmp/PICU-Calc.apk > /dev/null
+
+      - name: Publish to the dist branch
+        env:
+          V: ${{ steps.v.outputs.version }}
+          GOT_SHA: ${{ steps.x.outputs.sha }}
+        run: |
+          set -eu
+          BRANCH=dist
+          TAG="dist-v${V}"
+          case "$TAG" in
+            dist-v[0-9]*) ;;
+            *) echo "refusing tag '$TAG'"; exit 1 ;;
+          esac
+          [ "$BRANCH" = "dist" ] || { echo "refusing branch '$BRANCH'"; exit 1; }
+
+          git config user.name "picu-calc dist bot"
+          git config user.email "actions@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null 2>&1; then
+            git fetch --depth=1 origin "$BRANCH"
+            git checkout -B "$BRANCH" FETCH_HEAD
+          else
+            git checkout --orphan "$BRANCH"
+            git rm -rf . > /dev/null 2>&1 || true
+          fi
+
+          mkdir -p dist
+          cp /tmp/PICU-Calc.apk dist/PICU-Calc.apk
+          git add -A dist
+          if git diff --cached --quiet; then
+            echo "dist already holds this build"
+          else
+            git commit -m "dist: PICU-Calc.apk v${V} sha256 ${GOT_SHA}"
+          fi
+          git push origin "HEAD:refs/heads/${BRANCH}"
+
+          git tag -f "$TAG"
+          git push -f origin "refs/tags/${TAG}"
+          echo "published ${TAG}"
