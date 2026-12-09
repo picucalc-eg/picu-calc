@@ -26,6 +26,9 @@ jobs:
   dist:
     runs-on: ubuntu-latest
     steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+
       - name: Resolve version
         id: v
         run: |
